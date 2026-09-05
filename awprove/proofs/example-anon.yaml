@@ -1,0 +1,22 @@
+# awprove template proof (anonymous, no session). Copy this to start a new proof.
+#
+# It points at a stable public page on purpose: the value of a shipped example is
+# teaching the format and giving `awprove check` something to self-test offline, not
+# demonstrating a real product surface. Replace base/steps/assert for yours.
+name: example-anon
+base: https://example.com
+settle_ms: 2000
+
+steps:
+  - act: goto
+    value: /
+
+assert:
+  - id: the_page_renders_its_own_heading
+    describe: the visible page is the one we asked for, not an error shell
+    dom_present: "Example Domain"
+    dom_absent: "This page ran into an error"
+
+  - id: we_landed_on_the_right_origin
+    describe: no redirect carried us elsewhere
+    url_matches: "example\\.com"

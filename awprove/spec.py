@@ -1,0 +1,265 @@
+"""The proof spec: a journey a real user takes, and the truths that must hold at the end.
+
+A proof is declarative on purpose. The thing being productized is not "a script that
+checks a-tenant" — it is the LOOP: drive a surface as the real user, verify what actually
+rendered, and pin each truth so it goes red if it ever stops being true. A proof file
+is that loop written down once, so a person adds a new one without touching the engine.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+class ProofError(ValueError):
+    """A proof file is malformed. Loud on load, never a silent skip."""
+
+
+@dataclass
+class Step:
+    """One act in the journey, mirroring AitherBrowser's SESSION_ACTIONS so a proof
+    reads like the thing a human would do: goto, click, fill, press, wait, eval."""
+
+    act: str
+    selector: str = ""
+    text: str = ""
+    value: str = ""
+    x: int = 0
+    y: int = 0
+    timeout_ms: int = 15000
+
+    _ALLOWED = {
+        "goto", "click", "click_xy", "fill", "press", "select",
+        "wait", "scroll", "eval",
+    }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Step":
+        act = str(d.get("act", "")).strip().lower()
+        if act not in cls._ALLOWED:
+            raise ProofError(
+                f"step act {act!r} is not one of {sorted(cls._ALLOWED)}"
+            )
+        return cls(
+            act=act,
+            selector=str(d.get("selector", "")),
+            text=str(d.get("text", "")),
+            value=str(d.get("value", "")),
+            x=int(d.get("x", 0) or 0),
+            y=int(d.get("y", 0) or 0),
+            timeout_ms=int(d.get("timeout_ms", d.get("timeout", 15000)) or 15000),
+        )
+
+
+@dataclass
+class Assertion:
+    """One truth that must hold on the rendered page. Every field is optional and
+    ALL supplied ones must hold — an assertion with no predicate is a proof that
+    proves nothing and is rejected on load."""
+
+    id: str
+    describe: str = ""
+    dom_present: str = ""       # visible text that MUST appear
+    dom_absent: str = ""        # visible text that must NOT appear
+    url_matches: str = ""       # regex the final url must match
+    eval_true: str = ""         # JS expression whose result must be truthy (live)
+    vision_question: str = ""   # a yes/no question for a VLM about the screenshot
+    vision_expect: str = "yes"  # the answer that means PASS (default "yes")
+    regex: bool = False         # treat dom_present/dom_absent as regex, not substring
+    network_ok: str = ""        # a URL substring whose last status must be < 400
+
+    _PREDICATE_FIELDS = (
+        "dom_present", "dom_absent", "url_matches",
+        "eval_true", "vision_question", "network_ok",
+    )
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Assertion":
+        aid = str(d.get("id", "")).strip()
+        if not aid:
+            raise ProofError("every assertion needs an id")
+        a = cls(
+            id=aid,
+            describe=str(d.get("describe", "")),
+            dom_present=str(d.get("dom_present", "")),
+            dom_absent=str(d.get("dom_absent", "")),
+            url_matches=str(d.get("url_matches", "")),
+            eval_true=str(d.get("eval_true", "")),
+            vision_question=str(d.get("vision_question", "")),
+            vision_expect=str(d.get("vision_expect", "yes")).strip().lower(),
+            regex=bool(d.get("regex", False)),
+            network_ok=str(d.get("network_ok", "")),
+        )
+        if not any(getattr(a, f) for f in cls._PREDICATE_FIELDS):
+            raise ProofError(
+                f"assertion {aid!r} has no predicate — an assertion that checks "
+                "nothing passes on everything (the silent-no-op class)"
+            )
+        if a.regex:
+            for f in ("dom_present", "dom_absent"):
+                pat = getattr(a, f)
+                if pat:
+                    try:
+                        re.compile(pat)
+                    except re.error as exc:
+                        raise ProofError(
+                            f"assertion {aid!r} {f} is not a valid regex: {exc}"
+                        ) from exc
+        if a.url_matches:
+            try:
+                re.compile(a.url_matches)
+            except re.error as exc:
+                raise ProofError(
+                    f"assertion {aid!r} url_matches is not a valid regex: {exc}"
+                ) from exc
+        return a
+
+
+@dataclass
+class Proof:
+    """A named journey plus the truths that must hold at the end of it."""
+
+    name: str
+    base: str
+    steps: list[Step] = field(default_factory=list)
+    assertions: list[Assertion] = field(default_factory=list)
+    # How the browser gets the user's session. Either a storage_state dict, or the
+    # three truthful-session seeds (cookie + user + consent) resolved from env.
+    seed_cookie_env: str = "AWPROVE_AUTH_TOKEN"
+    seed_user_env: str = "AWPROVE_AUTH_USER"
+    cookie_domain: str = ""     # e.g. .aitherium.com — where the auth cookie is set
+    settle_ms: int = 8000       # wait after the last step before observing
+    engine: str = ""            # AitherBrowser engine hint (chromium/obscura/gpu)
+    consent_version: str = "1.0"  # the app's CONSENT_VERSION; a stale one is stripped on load
+
+    @property
+    def slug(self) -> str:
+        """A filename-safe id used for the generated gate and screenshots."""
+        return re.sub(r"[^a-z0-9]+", "_", self.name.lower()).strip("_")
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Proof":
+        name = str(d.get("name", "")).strip()
+        base = str(d.get("base", "")).strip()
+        if not name:
+            raise ProofError("a proof needs a name")
+        if not re.match(r"^https?://", base):
+            raise ProofError(f"proof {name!r} base must be an http(s) url, got {base!r}")
+        steps = [Step.from_dict(s) for s in (d.get("steps") or [])]
+        assertions = [Assertion.from_dict(a) for a in (d.get("assert") or d.get("assertions") or [])]
+        if not assertions:
+            raise ProofError(
+                f"proof {name!r} has no assertions — a journey that asserts nothing "
+                "is a screenshot, not a proof"
+            )
+        sess = d.get("session") or {}
+        return cls(
+            name=name,
+            base=base,
+            steps=steps,
+            assertions=assertions,
+            seed_cookie_env=str(sess.get("cookie_env", "AWPROVE_AUTH_TOKEN")),
+            seed_user_env=str(sess.get("user_env", "AWPROVE_AUTH_USER")),
+            cookie_domain=str(sess.get("cookie_domain", "")),
+            settle_ms=int(d.get("settle_ms", 8000) or 8000),
+            engine=str(d.get("engine", "")),
+            consent_version=str(sess.get("consent_version", "1.0") or "1.0"),
+        )
+
+
+def load_proof(path: str | Path) -> Proof:
+    p = Path(path)
+    if not p.exists():
+        raise ProofError(f"proof file not found: {p}")
+    try:
+        raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ProofError(f"proof {p} is not valid YAML: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ProofError(f"proof {p} must be a mapping at the top level")
+    return Proof.from_dict(raw)
+
+
+def resolve_storage_state(proof: Proof, env: dict[str, str] | None = None) -> dict | None:
+    """Build a Playwright storage_state from the truthful-session seeds in env.
+
+    Returns None when no token is set (an anonymous public proof needs no session).
+    Never reads or logs the token value beyond placing it in the cookie jar.
+    """
+    env = env if env is not None else dict(os.environ)
+    token = env.get(proof.seed_cookie_env, "").strip()
+    if not token:
+        return None
+    from urllib.parse import urlparse
+
+    host = urlparse(proof.base).hostname or ""
+    domain = proof.cookie_domain or host
+    origins = []
+    user = env.get(proof.seed_user_env, "").strip()
+    ls = [{"name": "aither_auth_token", "value": token}]
+    if user:
+        ls.append({"name": "aither_auth_user", "value": user})
+    # Consent is the third truthful-session seed. It MUST be a COMPLETE record: the OS
+    # shell removes a consent record it considers malformed (measured 2026-09-04 — a
+    # `{version,accepted}`-only seed was stripped from localStorage on load while the
+    # auth seeds survived), which drops getConsent() to null and leaves a verified user
+    # stuck on the lock screen because the desktop-skip is consent-gated. Match the
+    # ConsentRecord shape (version, accepted, timestamp, userAgent, source).
+    import json as _json
+
+    consent_version = getattr(proof, "consent_version", "1.0") or "1.0"
+    consent_record = {
+        "version": consent_version,
+        "accepted": True,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "userAgent": "awprove",
+        "source": "awprove-seed",
+    }
+    ls.append({"name": "aitheros-consent", "value": _json.dumps(consent_record)})
+    origins.append({"origin": proof.base.rstrip("/"), "localStorage": ls})
+    return {
+        "cookies": [{
+            "name": "aither_auth_token",
+            "value": token,
+            "domain": domain,
+            "path": "/",
+            "sameSite": "None",
+            "secure": True,
+        }],
+        "origins": origins,
+    }
+
+
+def local_storage_seeds(proof: Proof, env: dict[str, str] | None = None) -> list[dict]:
+    """The localStorage items a real signed-in session carries, as [{name, value}].
+
+    AitherBrowser's session_open applies storage_state COOKIES only — it ignores the
+    `origins`/localStorage half (measured 2026-09-04). The app rebuilds the auth
+    localStorage from the cookie, but `aitheros-consent` is a USER ACTION it never sets
+    itself, so a seeded session lands on the consent-gated lock screen. The runner
+    therefore injects these via eval + reload after opening the session.
+    """
+    env = env if env is not None else dict(os.environ)
+    token = env.get(proof.seed_cookie_env, "").strip()
+    if not token:
+        return []
+    import json as _json
+
+    version = getattr(proof, "consent_version", "1.0") or "1.0"
+    consent = _json.dumps({
+        "version": version, "accepted": True,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "userAgent": "awprove", "source": "awprove-seed",
+    })
+    seeds = [{"name": "aitheros-consent", "value": consent}]
+    user = env.get(proof.seed_user_env, "").strip()
+    if user:
+        seeds.append({"name": "aither_auth_user", "value": user})
+    seeds.append({"name": "aither_auth_token", "value": token})
+    return seeds
