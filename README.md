@@ -67,6 +67,22 @@ auth token and user profile; awprove seeds the three truthful-session items (aut
 cookie, user localStorage, consent) so a signed-in user is a signed-in user, not the
 logged-out shell.
 
+Seeds are only a claim. Set `session.verify_path` (e.g. `/api/auth/me`) and, after
+seeding, awprove asks the app from inside the session whether it sees a signed-in
+user: it fetches that same-origin path with the seeded cookie and bearer. Anything but
+a 200 makes the run DEAD (exit 2, "seeded session not verified"), never FAIL, because
+judging an anonymous page would blame the product for a broken session. The probe is
+off by default: the path must be served by the page's own origin, and an app whose
+auth API lives on another origin (app -> app-api) would answer its static shell's
+404. Absolute URLs, protocol-relative `//host` paths (also spelled `/\host`), and any
+path holding a control character or space (a browser drops a tab or newline, so
+`/<tab>/host` is `//host`) are refused.
+
+A `vision_question` assertion needs an eye: pass `--vision-url` (or set
+`AWPROVE_VISION_URL`) to an endpoint that takes `{"image", "prompt"}` and answers
+with `answer`/`description`/`text`. With none configured, or when it fails, the run
+is DEAD rather than silently passed.
+
 ## Why it's a client, not a service
 
 awprove drives any **AitherBrowser-shaped** browser service over HTTP and imports

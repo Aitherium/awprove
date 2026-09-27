@@ -137,6 +137,13 @@ class Proof:
     settle_ms: int = 8000       # wait after the last step before observing
     engine: str = ""            # AitherBrowser engine hint (chromium/obscura/gpu)
     consent_version: str = "1.0"  # the app's CONSENT_VERSION; a stale one is stripped on load
+    # Opt-in: a same-origin endpoint that answers 200 only for a signed-in caller. When
+    # set, the runner fetches it IN the page after seeding; anything but 200 means the
+    # seeds did not produce a real session, and the run is DEAD (could not judge), never
+    # FAIL. Off by default: an app whose auth API lives on another origin (app ->
+    # app-api) answers its static shell's 404 on the page origin, so a default probe
+    # would turn every run of such a proof into DEAD.
+    verify_path: str = ""
 
     @property
     def slug(self) -> str:
@@ -152,7 +159,8 @@ class Proof:
         if not re.match(r"^https?://", base):
             raise ProofError(f"proof {name!r} base must be an http(s) url, got {base!r}")
         steps = [Step.from_dict(s) for s in (d.get("steps") or [])]
-        assertions = [Assertion.from_dict(a) for a in (d.get("assert") or d.get("assertions") or [])]
+        raw_asserts = d.get("assert") or d.get("assertions") or []
+        assertions = [Assertion.from_dict(a) for a in raw_asserts]
         if not assertions:
             raise ProofError(
                 f"proof {name!r} has no assertions — a journey that asserts nothing "
@@ -170,7 +178,35 @@ class Proof:
             settle_ms=int(d.get("settle_ms", 8000) or 8000),
             engine=str(d.get("engine", "")),
             consent_version=str(sess.get("consent_version", "1.0") or "1.0"),
+            verify_path=_verify_path(sess),
         )
+
+
+def _verify_path(sess: dict[str, Any]) -> str:
+    """`session.verify_path`: opt-in; unset/`none`/`off`/`false` means no probe."""
+    raw = sess.get("verify_path", "")
+    if raw is None or raw is False:
+        return ""
+    val = str(raw).strip()
+    if val.lower() in {"", "none", "off", "false"}:
+        return ""
+    # The probe carries the seeded bearer, so the path must stay on the page's origin.
+    # A protocol-relative `//host/x` starts with "/" yet leaves it, and the browser's
+    # URL parser reaches that shape from more spellings than the raw string shows: it
+    # drops tab/CR/LF anywhere (`/\t/host/x`) and reads `\` as `/` (`/\host/x`). So no
+    # control character or space is accepted at all, and the `//` test runs on the
+    # value normalised the way a browser would normalise it.
+    if _CONTROL_OR_SPACE.search(val):
+        raise ProofError(
+            f"session.verify_path must not contain control characters or spaces, got {val!r}")
+    as_browser = val.replace("\\", "/")
+    if not as_browser.startswith("/") or as_browser.startswith("//"):
+        raise ProofError(f"session.verify_path must be a same-origin path, got {val!r}")
+    return val
+
+
+#: ASCII C0 controls, space and DEL: the URL parser strips or rewrites these.
+_CONTROL_OR_SPACE = re.compile(r"[\x00-\x20\x7f]")
 
 
 def load_proof(path: str | Path) -> Proof:

@@ -9,12 +9,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from .fixtures import break_assertion, passing_observation
 from .pin import gate_name, synthesize_gate
-from .runner import judge, run
+from .runner import _resolve_verify, http_vision, judge, run
 from .spec import ProofError, load_proof
 
 
@@ -25,9 +26,13 @@ def _cmd_run(args) -> int:
         if "=" in kv:
             k, v = kv.split("=", 1)
             hdrs[k.strip()] = v.strip()
+    vision = None
+    if args.vision_url:
+        env = dict(os.environ)
+        vision = http_vision(args.vision_url, verify=_resolve_verify(env))
     report = run(
         proof, browser_url=args.browser_url,
-        screenshot_dir=args.screenshots, headers=hdrs or None,
+        screenshot_dir=args.screenshots, headers=hdrs or None, vision=vision,
     )
     print(report.to_json() if args.json else report.summarize())
     return report.exit_code()
@@ -88,6 +93,9 @@ def main(argv=None) -> int:
     r.add_argument("--screenshots", default=None, help="dir for evidence screenshots")
     r.add_argument("--header", action="append",
                    help="k=v caller header for the browser service (e.g. X-User-Id=david); repeatable")
+    r.add_argument("--vision-url", default=os.getenv("AWPROVE_VISION_URL") or None,
+                   help="AitherVision-shaped endpoint (POST image+prompt) that answers a "
+                   "proof's vision assertions; default $AWPROVE_VISION_URL")
     r.set_defaults(fn=_cmd_run)
 
     p = sub.add_parser("pin", help="emit a self-testing gate that pins this proof")

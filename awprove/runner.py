@@ -73,6 +73,66 @@ def _post(client, url, **kw):
     return r.json()
 
 
+def session_probe_js(verify_path: str) -> str:
+    """In-page JS that fetches `verify_path` as the seeded user and returns its status.
+
+    Sends the auth cookie (credentials: include) AND the seeded bearer read back from
+    localStorage, so the probe asks exactly what the app will ask. The token is read
+    in-page, never re-embedded in the script. Any exception resolves to status 0.
+    """
+    import json as _json
+
+    return (
+        "(async()=>{try{const t=localStorage.getItem('aither_auth_token');"
+        f"const r=await fetch({_json.dumps(verify_path)},"
+        "{credentials:'include',headers:t?{Authorization:'Bearer '+t}:{}});"
+        "return r.status}catch(e){return 0}})()"
+    )
+
+
+def _status_of(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def http_vision(
+    url: str,
+    verify=True,
+    headers: dict[str, str] | None = None,
+    timeout: float = 150.0,
+):
+    """A vision callable over an AitherVision-shaped HTTP endpoint (awvision/pilot_look).
+
+    POSTs ``{"image": <b64>, "prompt": <question>, "question": <question>}`` and returns
+    the first non-empty ``answer``/``description``/``analysis``/``text`` field. A bare
+    service url (no path) is taken to mean its ``/analyze`` route. Raises on transport
+    errors or an empty answer so the runner reports DEAD, never a silent pass.
+    """
+    from urllib.parse import urlparse
+
+    target = url.strip()
+    if urlparse(target).path in ("", "/"):
+        target = target.rstrip("/") + "/analyze"
+
+    def _ask(screenshot_b64: str, question: str) -> str:
+        import httpx
+
+        with httpx.Client(timeout=timeout, verify=verify, headers=headers or {}) as c:
+            data = _post(c, target, json={
+                "image": screenshot_b64, "prompt": question, "question": question,
+            })
+        if isinstance(data, dict):
+            for key in ("answer", "description", "analysis", "text"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        raise RuntimeError(f"vision endpoint {target} returned no answer")
+
+    return _ask
+
+
 def run(
     proof: Proof,
     browser_url: str | None = None,
@@ -115,6 +175,10 @@ def run(
         hdrs.update(headers)
 
     needs_vision = any(a.vision_question for a in proof.assertions)
+    if needs_vision and vision is None:
+        vision_url = env.get("AWPROVE_VISION_URL", "").strip()
+        if vision_url:
+            vision = http_vision(vision_url, verify=verify, headers=hdrs)
     if needs_vision and vision is None:
         return ProofReport(
             name=proof.name, base=proof.base, ran=False, reachable=True,
@@ -170,6 +234,28 @@ def run(
                 _post(client, f"{browser_url}/session/{sid}/act",
                       json={"action": "eval", "value": setter})
 
+                # Seeded-session fidelity: seeds are only a claim. Ask the app, from
+                # inside the session, whether it sees a signed-in user. Anything but 200
+                # means the journey would run anonymous, and judging that page would
+                # report the product broken when the SESSION is — so it is DEAD.
+                if proof.verify_path:
+                    try:
+                        probe = _post(
+                            client, f"{browser_url}/session/{sid}/act",
+                            json={"action": "eval",
+                                  "value": session_probe_js(proof.verify_path)},
+                        )
+                        status = _status_of((probe or {}).get("value"))
+                    except (httpx.HTTPError, ValueError) as exc:
+                        status, why = 0, f"probe error: {exc}"
+                    else:
+                        why = f"{proof.verify_path} answered {status or 'nothing'}"
+                    if status != 200:
+                        return ProofReport(
+                            name=proof.name, base=proof.base, ran=False, reachable=True,
+                            dead_reason=f"seeded session not verified ({why})",
+                        )
+
             # Walk the journey.
             for step in proof.steps:
                 body = {
@@ -213,9 +299,23 @@ def run(
             # Vision probes.
             if needs_vision:
                 shot = observed.get("screenshot_base64", "")
+                if not shot:
+                    return ProofReport(
+                        name=proof.name, base=proof.base, ran=False, reachable=True,
+                        dead_reason="vision assertion needs a screenshot and the browser "
+                        "returned none",
+                    )
                 for a in proof.assertions:
                     if a.vision_question:
-                        obs.vision_results[a.vision_question] = vision(shot, a.vision_question)
+                        try:
+                            obs.vision_results[a.vision_question] = vision(
+                                shot, a.vision_question)
+                        except Exception as exc:  # noqa: BLE001 — a dead eye is DEAD, not FAIL
+                            return ProofReport(
+                                name=proof.name, base=proof.base, ran=False,
+                                reachable=True,
+                                dead_reason=f"vision endpoint failed: {exc}",
+                            )
 
             report = judge(proof, obs)
 
