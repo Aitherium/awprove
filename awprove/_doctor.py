@@ -33,7 +33,7 @@ PAIRS_WITH = ['awbrowse', 'adk', 'awscreen', 'awvision']
 #: platform-wide vars it also touches would be noise, and a doctor that floods
 #: gets ignored.
 ENV_REQUIRED = []
-ENV_OPTIONAL = ['AWPROVE_BROWSER_CA', 'AWPROVE_BROWSER_HEADERS', 'AWPROVE_BROWSER_INSECURE', 'AWPROVE_BROWSER_URL']
+ENV_OPTIONAL = ['AWPROVE_BROWSER_CA', 'AWPROVE_BROWSER_HEADERS', 'AWPROVE_BROWSER_INSECURE', 'AWPROVE_BROWSER_URL', 'AWPROVE_VISION_URL']
 
 
 def _installed(mod: str) -> "str | None":
