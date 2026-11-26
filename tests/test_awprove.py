@@ -142,3 +142,24 @@ def test_runner_has_no_unverified_tls_default():
     from pathlib import Path
     src = (Path(__file__).resolve().parents[1] / "awprove" / "runner.py").read_text(encoding="utf-8")
     assert "verify=" + "False" not in src, "runner must not hardcode disabled TLS verification"
+
+
+def test_consent_key_default_and_overrides():
+    from awprove.spec import local_storage_seeds, resolve_storage_state
+    p_default = Proof.from_dict({
+        "name": "d", "base": "https://app.example.test",
+        "assert": [{"id": "a", "dom_present": "ok"}],
+    })
+    seeds = local_storage_seeds(p_default, {"AWPROVE_AUTH_TOKEN": "tok"})
+    assert any(s["name"] == "aither_consent" for s in seeds)
+    # Proof YAML override
+    p_yaml = Proof.from_dict({
+        "name": "y", "base": "https://app.example.test",
+        "session": {"consent_key": "custom-consent"},
+        "assert": [{"id": "a", "dom_present": "ok"}],
+    })
+    assert any(s["name"] == "custom-consent" for s in local_storage_seeds(p_yaml, {"AWPROVE_AUTH_TOKEN": "tok"}))
+    # Env override takes precedence
+    st = resolve_storage_state(p_yaml, {"AWPROVE_AUTH_TOKEN": "tok", "AWPROVE_CONSENT_KEY": "env-consent"})
+    ls_names = [x["name"] for x in st["origins"][0]["localStorage"]]
+    assert "env-consent" in ls_names

@@ -38,9 +38,9 @@ def _resolve_verify(env: dict[str, str]):
     A standalone brick cannot import the fleet's internal-CA helper, so it takes the
     CA the caller names instead of silently trusting nothing:
 
-    * ``AWPROVE_BROWSER_CA=<path>``  -> verify against that CA bundle. On the fleet
-      this is the internal CA chain (``ca-chain.pem``) — the right answer against a
-      ``https://aitheros-*`` service, and the platform rule (never disable TLS
+    * ``AWPROVE_BROWSER_CA=<path>``  -> verify against that CA bundle. On an internal
+      fleet this is the internal CA chain (``ca-chain.pem``) — the right answer against a
+      private internal TLS service, and the platform rule (never disable TLS
       verification; trust the internal CA) satisfied.
     * ``AWPROVE_BROWSER_INSECURE=1`` -> opt OUT explicitly, for a quick probe against a
       self-signed dev service. A stated decision, never the default.
@@ -220,7 +220,7 @@ def run(
 
             # Inject localStorage the app expects but the browser service does not seed.
             # AitherBrowser applies storage_state COOKIES only, so a real session's
-            # localStorage (notably `aitheros-consent`, a user action the app never sets
+            # localStorage (notably the consent record, a user action the app never sets
             # from a cookie) must be written here: land on the origin, setItem each seed,
             # then reload so the app reads them on a fresh mount.
             seeds = local_storage_seeds(proof, env)

@@ -136,6 +136,7 @@ class Proof:
     cookie_domain: str = ""     # e.g. .aitherium.com — where the auth cookie is set
     settle_ms: int = 8000       # wait after the last step before observing
     engine: str = ""            # AitherBrowser engine hint (chromium/obscura/gpu)
+    consent_key: str = "aither_consent"  # localStorage key for the consent seed
     consent_version: str = "1.0"  # the app's CONSENT_VERSION; a stale one is stripped on load
     # Opt-in: a same-origin endpoint that answers 200 only for a signed-in caller. When
     # set, the runner fetches it IN the page after seeding; anything but 200 means the
@@ -177,6 +178,7 @@ class Proof:
             cookie_domain=str(sess.get("cookie_domain", "")),
             settle_ms=int(d.get("settle_ms", 8000) or 8000),
             engine=str(d.get("engine", "")),
+            consent_key=str(sess.get("consent_key", "aither_consent") or "aither_consent"),
             consent_version=str(sess.get("consent_version", "1.0") or "1.0"),
             verify_path=_verify_path(sess),
         )
@@ -249,6 +251,11 @@ def resolve_storage_state(proof: Proof, env: dict[str, str] | None = None) -> di
     # ConsentRecord shape (version, accepted, timestamp, userAgent, source).
     import json as _json
 
+    consent_key = (
+        env.get("AWPROVE_CONSENT_KEY", "").strip()
+        or getattr(proof, "consent_key", "aither_consent")
+        or "aither_consent"
+    )
     consent_version = getattr(proof, "consent_version", "1.0") or "1.0"
     consent_record = {
         "version": consent_version,
@@ -257,7 +264,7 @@ def resolve_storage_state(proof: Proof, env: dict[str, str] | None = None) -> di
         "userAgent": "awprove",
         "source": "awprove-seed",
     }
-    ls.append({"name": "aitheros-consent", "value": _json.dumps(consent_record)})
+    ls.append({"name": consent_key, "value": _json.dumps(consent_record)})
     origins.append({"origin": proof.base.rstrip("/"), "localStorage": ls})
     return {
         "cookies": [{
@@ -277,7 +284,7 @@ def local_storage_seeds(proof: Proof, env: dict[str, str] | None = None) -> list
 
     AitherBrowser's session_open applies storage_state COOKIES only — it ignores the
     `origins`/localStorage half (measured 2026-09-04). The app rebuilds the auth
-    localStorage from the cookie, but `aitheros-consent` is a USER ACTION it never sets
+    localStorage from the cookie, but the consent record is a USER ACTION it never sets
     itself, so a seeded session lands on the consent-gated lock screen. The runner
     therefore injects these via eval + reload after opening the session.
     """
@@ -287,13 +294,18 @@ def local_storage_seeds(proof: Proof, env: dict[str, str] | None = None) -> list
         return []
     import json as _json
 
+    consent_key = (
+        env.get("AWPROVE_CONSENT_KEY", "").strip()
+        or getattr(proof, "consent_key", "aither_consent")
+        or "aither_consent"
+    )
     version = getattr(proof, "consent_version", "1.0") or "1.0"
     consent = _json.dumps({
         "version": version, "accepted": True,
         "timestamp": "2026-01-01T00:00:00.000Z",
         "userAgent": "awprove", "source": "awprove-seed",
     })
-    seeds = [{"name": "aitheros-consent", "value": consent}]
+    seeds = [{"name": consent_key, "value": consent}]
     user = env.get(proof.seed_user_env, "").strip()
     if user:
         seeds.append({"name": "aither_auth_user", "value": user})
