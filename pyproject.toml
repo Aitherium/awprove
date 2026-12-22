@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Drive a page as the real user, check what actually rendered, and get a test that goes red if it ever stops being true."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = { text = "LicenseRef-MITNC-1.0" }
 authors = [{ name = "Aither" }]
 keywords = ["acceptance", "visual", "browser", "verification", "self-testing", "aitherium"]
 dependencies = [
