@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "1",
+  "name": "awprove",
+  "description": "Drive a page as the real user, check what rendered, and get a test that goes red if it stops being true.",
+  "url": "https://aitherium.github.io/awprove/",
+  "repository": "https://github.com/Aitherium/awprove",
+  "kind": "tool",
+  "status": "public",
+  "adopt": "Write one journey as a real user takes it, name the truths that must hold on the page, and get back a PASS/FAIL plus a gate that pins each truth.",
+  "pairs_with": [
+    "awbrowse",
+    "awvision",
+    "awscreen",
+    "awdk",
+    "awsh",
+    "awbench"
+  ],
+  "includes": []
+}

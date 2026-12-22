@@ -44,7 +44,7 @@ awprove run proofs/example-anon.yaml --browser-url https://127.0.0.1:8132
 
 # pin it: emit a self-testing gate that fails if the truth stops being true
 awprove pin proofs/example-anon.yaml --out .
-python check_awprove_example_anon.py --self-test
+python ./example_anon_gate.py --self-test
 ```
 
 A proof is a small YAML file — see [`awprove/proofs/example-anon.yaml`](awprove/proofs/example-anon.yaml):
@@ -96,6 +96,6 @@ An assertion is a **pure function of an Observation** (`awprove.assertions.evalu
 That is the whole trick: the exact predicate that gates production runs against a
 *fabricated* Observation — a good one and a broken one — with no browser, no network
 and no flake. So every generated gate carries a real `--self-test`, and the engine
-itself is gated by `check_awprove_engine.py` (AWP001/AWP002).
+itself is gated by its own built-in assertion test suite.
 
 Apache-2.0.
