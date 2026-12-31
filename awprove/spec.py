@@ -21,6 +21,22 @@ class ProofError(ValueError):
     """A proof file is malformed. Loud on load, never a silent skip."""
 
 
+def _int_field(d: dict[str, Any], key: str, default: int, *, min_val: int | None = None) -> int:
+    raw = d.get(key, default)
+    if raw is None or raw == "":
+        val = default
+    elif isinstance(raw, bool):
+        raise ProofError(f"{key} must be an integer, got {raw!r}")
+    else:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ProofError(f"{key} must be an integer, got {raw!r}") from exc
+    if min_val is not None and val < min_val:
+        raise ProofError(f"{key} must be >= {min_val}, got {val}")
+    return val
+
+
 @dataclass
 class Step:
     """One act in the journey, mirroring AitherBrowser's SESSION_ACTIONS so a proof
@@ -41,19 +57,22 @@ class Step:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Step":
+        if not isinstance(d, dict):
+            raise ProofError(f"each step must be a mapping, got {type(d).__name__}")
         act = str(d.get("act", "")).strip().lower()
         if act not in cls._ALLOWED:
             raise ProofError(
                 f"step act {act!r} is not one of {sorted(cls._ALLOWED)}"
             )
+        t_key = "timeout_ms" if "timeout_ms" in d else "timeout"
         return cls(
             act=act,
             selector=str(d.get("selector", "")),
             text=str(d.get("text", "")),
             value=str(d.get("value", "")),
-            x=int(d.get("x", 0) or 0),
-            y=int(d.get("y", 0) or 0),
-            timeout_ms=int(d.get("timeout_ms", d.get("timeout", 15000)) or 15000),
+            x=_int_field(d, "x", 0),
+            y=_int_field(d, "y", 0),
+            timeout_ms=_int_field(d, t_key, 15000, min_val=0),
         )
 
 
@@ -81,6 +100,8 @@ class Assertion:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Assertion":
+        if not isinstance(d, dict):
+            raise ProofError(f"each assertion must be a mapping, got {type(d).__name__}")
         aid = str(d.get("id", "")).strip()
         if not aid:
             raise ProofError("every assertion needs an id")
@@ -149,25 +170,39 @@ class Proof:
     @property
     def slug(self) -> str:
         """A filename-safe id used for the generated gate and screenshots."""
-        return re.sub(r"[^a-z0-9]+", "_", self.name.lower()).strip("_")
+        return re.sub(r"[^a-z0-9]+", "_", self.name.lower()).strip("_") or "proof"
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Proof":
+        if not isinstance(d, dict):
+            raise ProofError(f"proof must be a mapping, got {type(d).__name__}")
         name = str(d.get("name", "")).strip()
         base = str(d.get("base", "")).strip()
         if not name:
             raise ProofError("a proof needs a name")
         if not re.match(r"^https?://", base):
             raise ProofError(f"proof {name!r} base must be an http(s) url, got {base!r}")
-        steps = [Step.from_dict(s) for s in (d.get("steps") or [])]
+        raw_steps = d.get("steps") or []
+        if not isinstance(raw_steps, list):
+            raise ProofError(f"proof {name!r} steps must be a list")
+        steps = [Step.from_dict(s) for s in raw_steps]
         raw_asserts = d.get("assert") or d.get("assertions") or []
+        if not isinstance(raw_asserts, list):
+            raise ProofError(f"proof {name!r} assertions must be a list")
         assertions = [Assertion.from_dict(a) for a in raw_asserts]
         if not assertions:
             raise ProofError(
                 f"proof {name!r} has no assertions — a journey that asserts nothing "
                 "is a screenshot, not a proof"
             )
+        seen_ids: set[str] = set()
+        for a in assertions:
+            if a.id in seen_ids:
+                raise ProofError(f"proof {name!r} has duplicate assertion id {a.id!r}")
+            seen_ids.add(a.id)
         sess = d.get("session") or {}
+        if not isinstance(sess, dict):
+            raise ProofError(f"proof {name!r} session must be a mapping")
         return cls(
             name=name,
             base=base,
@@ -176,7 +211,7 @@ class Proof:
             seed_cookie_env=str(sess.get("cookie_env", "AWPROVE_AUTH_TOKEN")),
             seed_user_env=str(sess.get("user_env", "AWPROVE_AUTH_USER")),
             cookie_domain=str(sess.get("cookie_domain", "")),
-            settle_ms=int(d.get("settle_ms", 8000) or 8000),
+            settle_ms=_int_field(d, "settle_ms", 8000, min_val=0),
             engine=str(d.get("engine", "")),
             consent_key=str(sess.get("consent_key", "aither_consent") or "aither_consent"),
             consent_version=str(sess.get("consent_version", "1.0") or "1.0"),

@@ -133,6 +133,41 @@ def http_vision(
     return _ask
 
 
+def awvision_callable(**kwargs):
+    """Optional lazy adapter using an installed `awvision` VisionClient
+    for screenshot assertions.
+    """
+    def _ask(screenshot_b64: str, question: str) -> str:
+        import base64
+        import tempfile
+        from pathlib import Path
+
+        try:
+            import awvision
+        except ImportError as exc:
+            raise RuntimeError("awvision is not installed (pip install awvision)") from exc
+
+        raw = base64.b64decode(screenshot_b64)
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as fh:
+            fh.write(raw)
+            tmp_path = Path(fh.name)
+        try:
+            client = awvision.VisionClient(**kwargs)
+            res = client.ask(str(tmp_path), question)
+            ans = (
+                res.get("answer") or res.get("text") or res.get("description")
+                if isinstance(res, dict)
+                else str(res)
+            )
+            if not ans or not str(ans).strip():
+                raise RuntimeError("awvision returned an empty answer")
+            return str(ans).strip()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    return _ask
+
+
 def run(
     proof: Proof,
     browser_url: str | None = None,
@@ -157,18 +192,22 @@ def run(
     import base64
     import json as _json
     from pathlib import Path
+    from urllib.parse import quote
 
     import httpx
 
     env = env if env is not None else dict(os.environ)
-    browser_url = (browser_url or DEFAULT_BROWSER_URL).rstrip("/")
+    resolved_url = browser_url or env.get("AWPROVE_BROWSER_URL") or DEFAULT_BROWSER_URL
+    browser_url = resolved_url.rstrip("/")
     verify = _resolve_verify(env)
 
     hdrs: dict[str, str] = {}
     raw = env.get("AWPROVE_BROWSER_HEADERS", "").strip()
     if raw:
         try:
-            hdrs.update(_json.loads(raw))
+            parsed_hdrs = _json.loads(raw)
+            if isinstance(parsed_hdrs, dict):
+                hdrs.update({str(k): str(v) for k, v in parsed_hdrs.items()})
         except ValueError:
             pass
     if headers:
@@ -188,6 +227,7 @@ def run(
 
     storage_state = resolve_storage_state(proof, env)
     sid = None
+    sid_q = ""
     try:
         with httpx.Client(timeout=timeout, verify=verify, headers=hdrs) as client:
             try:
@@ -199,7 +239,7 @@ def run(
                         "storage_state": storage_state,
                     },
                 )
-            except (httpx.HTTPError, OSError) as exc:
+            except (httpx.HTTPError, OSError, ValueError) as exc:
                 hint = ""
                 if browser_url.startswith("http://") and (
                     "disconnect" in str(exc).lower() or "without sending" in str(exc).lower()
@@ -211,12 +251,18 @@ def run(
                     name=proof.name, base=proof.base, ran=False, reachable=False,
                     dead_reason=f"browser service unreachable at {browser_url}: {exc}{hint}",
                 )
+            if not isinstance(opened, dict):
+                return ProofReport(
+                    name=proof.name, base=proof.base, ran=False, reachable=False,
+                    dead_reason=f"browser returned non-object open reply: {type(opened).__name__}",
+                )
             sid = opened.get("session_id") or opened.get("sid") or opened.get("id")
             if not sid:
                 return ProofReport(
                     name=proof.name, base=proof.base, ran=False, reachable=False,
                     dead_reason=f"browser did not return a session id: {opened!r}",
                 )
+            sid_q = quote(str(sid), safe="")
 
             # Inject localStorage the app expects but the browser service does not seed.
             # AitherBrowser applies storage_state COOKIES only, so a real session's
@@ -225,14 +271,20 @@ def run(
             # then reload so the app reads them on a fresh mount.
             seeds = local_storage_seeds(proof, env)
             if seeds:
-                _post(client, f"{browser_url}/session/{sid}/act",
-                      json={"action": "goto", "value": proof.base, "timeout_ms": 25000})
-                setter = ";".join(
-                    f"localStorage.setItem({_json.dumps(s['name'])},{_json.dumps(s['value'])})"
-                    for s in seeds
-                )
-                _post(client, f"{browser_url}/session/{sid}/act",
-                      json={"action": "eval", "value": setter})
+                try:
+                    _post(client, f"{browser_url}/session/{sid_q}/act",
+                          json={"action": "goto", "value": proof.base, "timeout_ms": 25000})
+                    setter = ";".join(
+                        f"localStorage.setItem({_json.dumps(s['name'])},{_json.dumps(s['value'])})"
+                        for s in seeds
+                    )
+                    _post(client, f"{browser_url}/session/{sid_q}/act",
+                          json={"action": "eval", "value": setter})
+                except (httpx.HTTPError, OSError, ValueError) as exc:
+                    return ProofReport(
+                        name=proof.name, base=proof.base, ran=False, reachable=True,
+                        dead_reason=f"browser failed while seeding session: {exc}",
+                    )
 
                 # Seeded-session fidelity: seeds are only a claim. Ask the app, from
                 # inside the session, whether it sees a signed-in user. Anything but 200
@@ -241,12 +293,12 @@ def run(
                 if proof.verify_path:
                     try:
                         probe = _post(
-                            client, f"{browser_url}/session/{sid}/act",
+                            client, f"{browser_url}/session/{sid_q}/act",
                             json={"action": "eval",
                                   "value": session_probe_js(proof.verify_path)},
                         )
-                        status = _status_of((probe or {}).get("value"))
-                    except (httpx.HTTPError, ValueError) as exc:
+                        status = _status_of((probe if isinstance(probe, dict) else {}).get("value"))
+                    except (httpx.HTTPError, OSError, ValueError) as exc:
                         status, why = 0, f"probe error: {exc}"
                     else:
                         why = f"{proof.verify_path} answered {status or 'nothing'}"
@@ -256,45 +308,69 @@ def run(
                             dead_reason=f"seeded session not verified ({why})",
                         )
 
-            # Walk the journey.
-            for step in proof.steps:
-                body = {
-                    "action": step.act, "selector": step.selector,
-                    "text": step.text, "value": step.value,
-                    "x": step.x, "y": step.y, "timeout_ms": step.timeout_ms,
-                }
-                _post(client, f"{browser_url}/session/{sid}/act", json=body)
-            if proof.settle_ms:
-                _post(
-                    client, f"{browser_url}/session/{sid}/act",
-                    json={"action": "wait", "timeout_ms": proof.settle_ms},
+            # Walk the journey — any browser transport/protocol failure mid-journey
+            # is DEAD (could not judge), never an unhandled traceback (exit 1).
+            try:
+                for step in proof.steps:
+                    body = {
+                        "action": step.act, "selector": step.selector,
+                        "text": step.text, "value": step.value,
+                        "x": step.x, "y": step.y, "timeout_ms": step.timeout_ms,
+                    }
+                    _post(client, f"{browser_url}/session/{sid_q}/act", json=body)
+                if proof.settle_ms:
+                    _post(
+                        client, f"{browser_url}/session/{sid_q}/act",
+                        json={"action": "wait", "timeout_ms": proof.settle_ms},
+                    )
+
+                # Record the page the user is now looking at.
+                observed = _post(client, f"{browser_url}/session/{sid_q}/observe", json={})
+                if not isinstance(observed, dict):
+                    return ProofReport(
+                        name=proof.name, base=proof.base, ran=False, reachable=True,
+                        dead_reason=(
+                            "browser returned non-object observe reply: "
+                            f"{type(observed).__name__}"
+                        ),
+                    )
+            except (httpx.HTTPError, OSError, ValueError) as exc:
+                return ProofReport(
+                    name=proof.name, base=proof.base, ran=False, reachable=True,
+                    dead_reason=f"browser failed mid-journey: {exc}",
                 )
 
-            # Record the page the user is now looking at.
-            observed = _post(client, f"{browser_url}/session/{sid}/observe", json={})
             net = []
             try:
-                net = client.get(f"{browser_url}/session/{sid}/network").json()
+                net = client.get(f"{browser_url}/session/{sid_q}/network").json()
                 if isinstance(net, dict):
                     net = net.get("network") or net.get("responses") or []
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, OSError, ValueError):
                 net = []
 
             obs = Observation(
-                url=observed.get("url", ""),
-                title=observed.get("title", ""),
-                text=observed.get("text", ""),
+                url=str(observed.get("url", "") or ""),
+                title=str(observed.get("title", "") or ""),
+                text=str(observed.get("text", "") or ""),
                 network=net if isinstance(net, list) else [],
             )
 
             # Live JS probes for eval_true assertions.
             for a in proof.assertions:
                 if a.eval_true:
-                    res = _post(
-                        client, f"{browser_url}/session/{sid}/act",
-                        json={"action": "eval", "value": a.eval_true},
+                    try:
+                        res = _post(
+                            client, f"{browser_url}/session/{sid_q}/act",
+                            json={"action": "eval", "value": a.eval_true},
+                        )
+                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                        return ProofReport(
+                            name=proof.name, base=proof.base, ran=False, reachable=True,
+                            dead_reason=f"browser eval probe failed for {a.id!r}: {exc}",
+                        )
+                    obs.eval_results[a.eval_true] = (
+                        res.get("value") if isinstance(res, dict) else None
                     )
-                    obs.eval_results[a.eval_true] = res.get("value")
 
             # Vision probes.
             if needs_vision:
@@ -328,9 +404,9 @@ def run(
             return report
         # end with
     finally:
-        if sid:
+        if sid_q:
             try:
                 with httpx.Client(timeout=15.0, verify=verify, headers=hdrs) as c:
-                    c.post(f"{browser_url}/session/{sid}/close")
+                    c.post(f"{browser_url}/session/{sid_q}/close")
             except Exception:  # noqa: BLE001 — best-effort cleanup, never masks the verdict
                 pass
