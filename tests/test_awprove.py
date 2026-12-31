@@ -13,7 +13,6 @@ import ast
 from pathlib import Path
 
 import pytest
-
 from awprove import (
     Observation,
     break_assertion,

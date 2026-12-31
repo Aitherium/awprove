@@ -49,6 +49,16 @@ class ProofReport:
             lines.append(f"  screenshots: {', '.join(self.screenshots)}")
         return "\n".join(lines)
 
+    def to_prism_symptom(self) -> str:
+        """Format a failed or dead proof report as a symptom string for awprism."""
+        if self.dead:
+            return f"awprove DEAD on {self.name} ({self.base}): {self.dead_reason or 'browser unreachable'}"
+        failed = [f"{r.id}: {r.detail}" for r in self.results if not r.ok]
+        if not failed:
+            return f"awprove PASS on {self.name} ({self.observed_url or self.base})"
+        where = self.observed_url or self.base
+        return f"awprove FAIL on {self.name} ({where}): " + "; ".join(failed)
+
     def to_json(self) -> str:
         d = asdict(self)
         d["passed"] = self.passed

@@ -31,9 +31,38 @@ def _literal_of(pattern: str) -> str:
     return lit or "x"
 
 
+def _sample_for_regex(pattern: str) -> str | None:
+    """Synthesize a short string matching common proof regex patterns, or None."""
+    # Try simple expansions for \d, \s, \w, alternations (first branch), and stripped metachars.
+    candidates: list[str] = [pattern]
+    branch = pattern.split("|", 1)[0]
+    for raw in (pattern, branch):
+        expanded = raw.replace(r"\d", "0").replace(r"\s", " ").replace(r"\w", "a")
+        expanded = re.sub(r"\\(.)", r"\1", expanded)
+        cleaned = re.sub(r"[\^$*+?()\[\]{}]", "", expanded)
+        candidates.extend([expanded, cleaned])
+    candidates.append(_literal_of(pattern))
+    for cand in candidates:
+        if cand and re.search(pattern, cand):
+            return cand
+    return None
+
+
 def passing_observation(proof: Proof) -> Observation:
     """One synthetic page on which every assertion in the proof holds."""
-    present = [a.dom_present for a in proof.assertions if a.dom_present]
+    present: list[str] = []
+    for a in proof.assertions:
+        if not a.dom_present:
+            continue
+        if a.regex:
+            sample = _sample_for_regex(a.dom_present)
+            if sample is None:
+                raise UnsynthesizableProofError(
+                    f"cannot synthesize text matching /{a.dom_present}/ for {a.id!r}"
+                )
+            present.append(sample)
+        else:
+            present.append(a.dom_present)
     text = " | ".join(present) + " | awprove-fixture-filler"
     for a in proof.assertions:
         if a.dom_absent:
@@ -47,7 +76,8 @@ def passing_observation(proof: Proof) -> Observation:
     url = proof.base.rstrip("/")
     for a in proof.assertions:
         if a.url_matches and not re.search(a.url_matches, url):
-            candidate = f"{proof.base.rstrip('/')}/{_literal_of(a.url_matches)}"
+            lit = _sample_for_regex(a.url_matches) or _literal_of(a.url_matches)
+            candidate = f"{proof.base.rstrip('/')}/{lit.lstrip('/')}"
             if re.search(a.url_matches, candidate):
                 url = candidate
             else:
@@ -77,9 +107,16 @@ def break_assertion(base: Observation, assertion: Assertion) -> Observation:
     obs = copy.deepcopy(base)
     a = assertion
     if a.dom_present:
-        obs.text = obs.text.replace(a.dom_present, "")
+        if a.regex:
+            obs.text = re.sub(a.dom_present, "", obs.text)
+        else:
+            obs.text = obs.text.replace(a.dom_present, "")
     elif a.dom_absent:
-        obs.text = obs.text + " " + a.dom_absent
+        if a.regex:
+            sample = _sample_for_regex(a.dom_absent) or a.dom_absent
+            obs.text = obs.text + " " + sample
+        else:
+            obs.text = obs.text + " " + a.dom_absent
     elif a.eval_true:
         obs.eval_results[a.eval_true] = False
     elif a.network_ok:
@@ -91,4 +128,6 @@ def break_assertion(base: Observation, assertion: Assertion) -> Observation:
         obs.vision_results[a.vision_question] = "no" if a.vision_expect != "no" else "yes"
     elif a.url_matches:
         obs.url = "about:blank"
+        if re.search(a.url_matches, obs.url):
+            obs.url = ""
     return obs

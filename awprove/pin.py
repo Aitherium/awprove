@@ -30,11 +30,11 @@ import sys
 from pathlib import Path
 
 try:
-    from awprove.spec import load_proof
+    from awprove.spec import ProofError, load_proof
     from awprove.runner import run, judge
-    from awprove.fixtures import passing_observation, break_assertion
+    from awprove.fixtures import UnsynthesizableProofError, passing_observation, break_assertion
 except ImportError:
-    sys.stderr.write("awprove is not installed: pip install -e AitherOS/packages/awprove\\n")
+    sys.stderr.write("awprove is not installed: pip install awprove\\n")
     sys.exit(2)
 
 PROOF_PATH = Path(__file__).resolve().parent / {proof_rel!r}
@@ -43,8 +43,12 @@ if not PROOF_PATH.exists():
 
 
 def _self_test() -> int:
-    proof = load_proof(PROOF_PATH)
-    good = passing_observation(proof)
+    try:
+        proof = load_proof(PROOF_PATH)
+        good = passing_observation(proof)
+    except (ProofError, UnsynthesizableProofError) as exc:
+        print(f"SELF-TEST FAIL: {{exc}}")
+        return 1
     if not judge(proof, good).passed:
         print("SELF-TEST FAIL: the fabricated passing page did not pass")
         return 1

@@ -40,6 +40,11 @@ class Observation:
         """The status of the last network call whose URL contains `url_substr`."""
         hit = None
         for call in self.network:
-            if url_substr in str(call.get("url", "")):
+            if isinstance(call, dict) and url_substr in str(call.get("url", "")):
                 hit = call
-        return int(hit["status"]) if hit and "status" in hit else None
+        if not hit or "status" not in hit or hit["status"] is None or isinstance(hit["status"], bool):
+            return None
+        try:
+            return int(hit["status"])
+        except (TypeError, ValueError):
+            return None
